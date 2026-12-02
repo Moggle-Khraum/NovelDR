@@ -521,6 +521,7 @@ export default function ReaderScreen() {
     setTtsVoiceId,
     ttsVoices,
     reloadVoices,
+    openTTSSettings,
     showTTSSettings,
     setShowTTSSettings,
     showTTSHelp,
@@ -1661,7 +1662,7 @@ export default function ReaderScreen() {
                         Haptics.impactAsync(
                           Haptics.ImpactFeedbackStyle.Medium,
                         ).catch(() => {});
-                        setShowTTSSettings(true);
+                        openTTSSettings();
                       }}
                       delayLongPress={400}
                       accessibilityLabel={
