@@ -3,10 +3,16 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import * as Speech from "expo-speech";
 import * as Haptics from "expo-haptics";
 import * as KeepAwake from "expo-keep-awake";
-import { AccessibilityInfo, AppState, InteractionManager } from "react-native";
+import {
+  Alert,
+  AccessibilityInfo,
+  AppState,
+  InteractionManager,
+} from "react-native";
 import * as Notifications from "expo-notifications";
 import * as FileSystem from "expo-file-system/legacy";
 import { TTS_SETTINGS_FILE } from "@/constants/readerSettings";
+import { getSpeechLanguage } from "@/hooks/scrapers/sourceLanguages";
 import {
   updateMediaSession,
   clearMediaSession,
@@ -56,6 +62,10 @@ export function useTTS({
   const watchdogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoNextTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isMountedRef = useRef(true);
+  // Languages the device's TTS has failed for. Persisted in the settings file.
+  const unsupportedLangsRef = useRef<Set<string>>(new Set());
+  // True once any sentence has finished speaking in this hook's lifetime.
+  const ttsEverFinishedRef = useRef(false);
 
   useEffect(() => {
     ttsActiveRef.current = ttsActive;
@@ -96,19 +106,15 @@ export function useTTS({
             setTtsAutoNext(!!s.autoNext);
             ttsAutoNextRef.current = !!s.autoNext;
           }
+          if (Array.isArray(s.unsupportedLanguages)) {
+            unsupportedLangsRef.current = new Set(s.unsupportedLanguages);
+          }
         }
       } catch (e) {
         console.warn("[TTS] Failed to load TTS settings:", e);
       }
-      try {
-        const voices = await Speech.getAvailableVoicesAsync();
-        const english = voices.filter((v) =>
-          v.language?.toLowerCase().startsWith("en"),
-        );
-        setTtsVoices(english.length > 0 ? english : voices);
-      } catch (e) {
-        console.warn("[TTS] Could not load voices:", e);
-      }
+      // Voices are NOT enumerated here. Listing voices on mount crashed on
+      // some devices; they load only when the voice settings modal opens.
     })();
   }, []);
 
@@ -125,6 +131,7 @@ export function useTTS({
             voiceId,
             rate,
             autoNext: autoNext ?? ttsAutoNextRef.current,
+            unsupportedLanguages: [...unsupportedLangsRef.current],
           }),
         );
       } catch (e) {
@@ -158,9 +165,36 @@ export function useTTS({
     } catch {}
   }, [clearWatchdogTimer]);
 
+  const notifyTTSUnsupported = useCallback(() => {
+    Alert.alert(
+      "Voice unavailable",
+      "Text-to-speech isn't available for this novel's language on your device. You can keep reading the text.",
+    );
+  }, []);
+
+  const markTTSUnsupported = useCallback(
+    (language: string) => {
+      if (unsupportedLangsRef.current.has(language)) return;
+      unsupportedLangsRef.current.add(language);
+      saveTtsSettings(
+        ttsVoiceIdRef.current,
+        ttsRateRef.current,
+        ttsAutoNextRef.current,
+      );
+      notifyTTSUnsupported();
+    },
+    [saveTtsSettings, notifyTTSUnsupported],
+  );
+
   const speakSentence = useCallback(
     (sentences: string[], index: number) => {
       if (!isMountedRef.current) return;
+      const speechLang = getSpeechLanguage(novel?.sourceUrl ?? "");
+      if (unsupportedLangsRef.current.has(speechLang)) {
+        notifyTTSUnsupported();
+        stopTTS();
+        return;
+      }
       if (index >= sentences.length || !ttsActiveRef.current) {
         const finishedNaturally =
           index >= sentences.length && ttsActiveRef.current;
@@ -258,7 +292,7 @@ export function useTTS({
           Speech.stop();
         } catch {}
         Speech.speak(sentences[index], {
-          language: "en",
+          language: speechLang,
           pitch: 1.0,
           rate: ttsRateRef.current,
           voice: ttsVoiceIdRef.current,
@@ -268,6 +302,7 @@ export function useTTS({
             clearWatchdogTimer();
             ttsStallRetryCountRef.current = 0;
             ttsErrorCountRef.current = 0;
+            ttsEverFinishedRef.current = true;
             speakSentence(sentences, index + 1);
           },
           onError: (err) => {
@@ -277,6 +312,9 @@ export function useTTS({
             clearWatchdogTimer();
             ttsErrorCountRef.current += 1;
             if (ttsErrorCountRef.current > 3) {
+              // Errors before any sentence ever finished mean this device
+              // can't speak this language. Remember that and say so.
+              if (!ttsEverFinishedRef.current) markTTSUnsupported(speechLang);
               stopTTS();
               return;
             }
@@ -285,10 +323,19 @@ export function useTTS({
         });
       } catch (err) {
         console.error("[TTS] Unexpected error in speakSentence:", err);
+        if (!ttsEverFinishedRef.current) markTTSUnsupported(speechLang);
         stopTTS();
       }
     },
-    [stopTTS, clearWatchdogTimer, novel, chapterIndex, goToNextChapter],
+    [
+      stopTTS,
+      clearWatchdogTimer,
+      novel,
+      chapterIndex,
+      goToNextChapter,
+      markTTSUnsupported,
+      notifyTTSUnsupported,
+    ],
   );
 
   // While backgrounded/screen-locked, JS timers (including the watchdog)
@@ -381,7 +428,7 @@ export function useTTS({
       try {
         Speech.stop();
         Speech.speak("This is a voice preview.", {
-          language: "en",
+          language: getSpeechLanguage(novel?.sourceUrl ?? ""),
           pitch: 1.0,
           rate: ttsRateRef.current,
           voice: ttsVoiceIdRef.current,
@@ -390,7 +437,7 @@ export function useTTS({
         console.warn("[TTS] Preview error:", err);
       }
     }, 200);
-  }, [stopTTS]);
+  }, [stopTTS, novel]);
 
   const toggleTtsAutoNext = useCallback(() => {
     setTtsAutoNext((prev) => {
@@ -417,17 +464,27 @@ export function useTTS({
     setAutoNextCountdownActive(false);
   }, []);
 
-  const reloadVoices = useCallback(async () => {
+  // Called only from the voice settings modal, never on mount.
+  const loadVoicesForNovel = useCallback(async () => {
     try {
+      const lang = getSpeechLanguage(novel?.sourceUrl ?? "");
+      const prefix = lang.split("-")[0].toLowerCase();
       const voices = await Speech.getAvailableVoicesAsync();
-      const english = voices.filter((v) =>
-        v.language?.toLowerCase().startsWith("en"),
+      const matching = voices.filter((v) =>
+        v.language?.toLowerCase().startsWith(prefix),
       );
-      setTtsVoices(english.length > 0 ? english : voices);
+      setTtsVoices(matching.length > 0 ? matching : voices);
     } catch (e) {
-      console.warn("[TTS] Could not reload voices:", e);
+      console.warn("[TTS] Could not load voices:", e);
     }
-  }, []);
+  }, [novel]);
+
+  const reloadVoices = loadVoicesForNovel;
+
+  const openTTSSettings = useCallback(() => {
+    setShowTTSSettings(true);
+    loadVoicesForNovel();
+  }, [loadVoicesForNovel]);
 
   useEffect(() => {
     const subscription = Notifications.addNotificationResponseReceivedListener(
@@ -501,6 +558,7 @@ export function useTTS({
     setTtsVoiceId,
     ttsVoices,
     reloadVoices, // <-- added
+    openTTSSettings,
     showTTSSettings,
     setShowTTSSettings,
     showTTSHelp,
