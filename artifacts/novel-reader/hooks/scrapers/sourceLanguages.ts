@@ -13,6 +13,8 @@
 // 2. Keep the entry in the same place as its group (EN or MTL) for easy review.
 // 3. If the site has a scraper, also add it to hooks/scrapers/registry.ts and
 //    to getSourceDisplayName in app/(tabs)/index.tsx.
+// 4. If the site is "etc" (not English or MTL), also add its speech code to
+//    SPEECH_LANGUAGE_BY_HOST below, or TTS will speak it as English.
 // ───────────────────────────────────────────────────────────────────────────
 
 export type SourceLanguage = "en" | "mtl" | "etc";
@@ -78,6 +80,31 @@ export const getSourceFlag = (sourceUrl: string): string | null => {
     return SOURCE_FLAG[host] ?? null;
   } catch {
     return null;
+  }
+};
+
+// ── Speech language registry ───────────────────────────────────────────────
+// BCP-47 codes passed to expo-speech for "etc" sites. English and MTL sites
+// (and unlisted sites) fall back to en-US.
+const SPEECH_LANGUAGE_BY_HOST: Record<string, string> = {
+  "jaomix.ru": "ru-RU",
+  "lightnovelvf.com": "fr-FR",
+  "webnovel.vn": "vi-VN",
+  "centralnovel.com": "pt-BR",
+  "novelasligeras.net": "es-ES",
+  "novelasligera.com": "es-ES",
+  "meionovels.com": "id-ID",
+};
+
+/** Returns the speech language code for a saved source URL. */
+export const getSpeechLanguage = (sourceUrl: string): string => {
+  try {
+    const host = new URL(sourceUrl).hostname
+      .toLowerCase()
+      .replace(/^www\./, "");
+    return SPEECH_LANGUAGE_BY_HOST[host] ?? "en-US";
+  } catch {
+    return "en-US";
   }
 };
 
